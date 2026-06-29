@@ -21,6 +21,7 @@
 #include <stdbool.h>
 
 #include "caml/addrmap.h"
+#include "caml/camlatomic.h"
 #include "caml/config.h"
 #include "caml/codefrag.h"
 #include "caml/domain.h"
@@ -42,6 +43,11 @@
 
 /* Default speed setting for the major GC. */
 _Atomic uintnat caml_percent_free = Percent_free_def;
+_Atomic uintnat caml_small_heap_limit = Small_heap_limit_def;
+
+/* The mark stack will be pruned if it grows bigger than
+   1/caml_mark_stack_prune_factor of the domain's major heap size */
+atomic_uintnat caml_mark_stack_prune_factor = 32;
 
 /* This variable is only written with the world stopped, so it need not be
    atomic */
@@ -83,9 +89,11 @@ static atomic_uintnat num_domains_to_ephe_sweep;
    a domain finishes processing its first or last finalisers, it decrements the
    appropriate counter.
 
-   Newly created domains increment both the counters. Terminating domain
-   orphans its finalisers and then decrements the counters. See
-   [caml_final_domain_terminate]. */
+   Newly created domains increment both counters. A terminating domain
+   orphans its finalisers and then decrements the counters. The counters
+   also increase when some orphaned finalisers are adopted by a terminating
+   domain that had orphaned its finalisers. See [caml_final_domain_terminate]
+   and [adopt_orphaned_work]. */
 static atomic_uintnat num_domains_to_final_update_first;
 static atomic_uintnat num_domains_to_final_update_last;
 
@@ -94,8 +102,9 @@ static atomic_uintnat num_domains_to_final_update_last;
    will decrement the counters when the corresponding finalisers are processed
    for that domain. We would like to preserve this invariant when adopting
    orphaned finalisers. To this end, we orphan and adopt finalisers only in
-   [Phase_sweep_and_mark_main] when [num_domains_to_final_update_*] counters
-   have not been decremented for the domain yet.
+   [Phase_sweep_main] or [Phase_sweep_and_mark_main] when
+   [num_domains_to_final_update_*] counters have not been decremented
+   for the domain yet.
 
    [num_domains_orphaning_finalisers] keeps a count of the number of domains
    currently orphaning finalisers. This counter is only used in the
@@ -105,12 +114,6 @@ static atomic_uintnat num_domains_to_final_update_last;
    adopted before moving onto [Phase_mark_final] where the [GC.finalise]
    (finalise first) finalisers are processed. */
 static atomic_uintnat num_domains_orphaning_finalisers = 0;
-
-enum global_roots_status{
-  WORK_UNSTARTED,
-  WORK_STARTED
-};
-static atomic_uintnat domain_global_roots_started;
 
 gc_phase_t caml_gc_phase;
 
@@ -136,6 +139,8 @@ Caml_inline char caml_gc_phase_char(int may_access_gc_phase) {
   if (!may_access_gc_phase)
     return 'U';
   switch (caml_gc_phase) {
+    case Phase_sweep_main:
+      return 'S';
     case Phase_sweep_and_mark_main:
       return 'M';
     case Phase_mark_final:
@@ -231,6 +236,24 @@ Caml_inline void prefetch_block(value v)
 }
 
 /*******************************************************************************
+ * Handling work counters
+ ******************************************************************************/
+
+static uintnat mark_work_done_between_slices(void)
+{
+  uintnat work = Caml_state->mark_work_done_between_slices;
+  Caml_state->mark_work_done_between_slices = 0;
+  return work;
+}
+
+static uintnat sweep_work_done_between_slices(void)
+{
+  uintnat work = Caml_state->sweep_work_done_between_slices;
+  Caml_state->sweep_work_done_between_slices = 0;
+  return work;
+}
+
+/*******************************************************************************
  * Ephemerons
  ******************************************************************************/
 
@@ -268,6 +291,9 @@ static void ephe_next_cycle (void)
 
 static void ephe_todo_list_emptied (void)
 {
+  /* If we haven't started marking, the todo list can grow (during ephemeron
+     allocation), so we should not yet announce that it has emptied */
+  CAMLassert (caml_marking_started());
   caml_plat_lock_blocking(&ephe_lock);
 
   /* Force next ephemeron marking cycle in order to avoid reasoning about
@@ -283,6 +309,18 @@ static void ephe_todo_list_emptied (void)
              caml_atomic_counter_value(&ephe_cycle_info.num_domains_todo));
 
   caml_plat_unlock(&ephe_lock);
+}
+
+/* Prepare to mark ephemerons by making all 'live' ephes become 'todo' */
+static void prepare_for_ephe_marking(caml_domain_state *domain)
+{
+  CAMLassert(domain->ephe_info->todo == (value) NULL);
+  domain->ephe_info->todo = domain->ephe_info->live;
+  domain->ephe_info->live = (value) NULL;
+  domain->ephe_info->must_sweep_ephe = 0;
+  domain->ephe_info->cycle = 0;
+  domain->ephe_info->cursor.todop = NULL;
+  domain->ephe_info->cursor.cycle = 0;
 }
 
 /* Record that ephemeron marking was done for the given ephemeron cycle. */
@@ -305,6 +343,40 @@ static void record_ephe_marking_done (uintnat ephe_cycle)
   caml_plat_unlock(&ephe_lock);
 }
 
+Caml_inline value ephe_list_tail(value e)
+{
+  value last = 0;
+  while (e != 0) {
+    CAMLassert (Tag_val(e) == Abstract_tag);
+    last = e;
+    e = Ephe_link(e);
+  }
+  return last;
+}
+
+/* Prepare to mark ephemerons by moving the ephemerons on the live
+   list to the todo list. This is needed since the live list may
+   contain ephemerons with unmarked keys, which need to be
+   cleaned. This code is executed exactly once per major cycle per
+   domain, using the [ephe_info->must_sweep_ephe] state as
+   a reminder. */
+static void prepare_for_ephe_sweeping(caml_domain_state *domain_state)
+{
+  value e = ephe_list_tail (domain_state->ephe_info->todo);
+  if (e == (value)NULL) {
+    domain_state->ephe_info->todo = domain_state->ephe_info->live;
+  } else {
+    CAMLassert(Ephe_link(e) == (value)NULL);
+    Ephe_link(e) = domain_state->ephe_info->live;
+  }
+  domain_state->ephe_info->live = (value)NULL;
+  /* If the todo list is empty, then the domain has no ephemeron
+     sweeping work to do. */
+  if (domain_state->ephe_info->todo == (value)NULL) {
+      (void)caml_atomic_counter_decr(&num_domains_to_ephe_sweep);
+  }
+}
+
 #define EPHE_MARK_DEFAULT 0
 #define EPHE_MARK_FORCE_ALIVE 1
 
@@ -320,6 +392,7 @@ static intnat ephe_mark (intnat budget, uintnat for_cycle,
   int alive_data;
   intnat marked = 0, trivial_data = 0, made_live = 0;
 
+  CAMLassert(caml_marking_started());
   if (domain_state->ephe_info->cursor.cycle == for_cycle &&
       !force_alive) {
     prev_linkp = domain_state->ephe_info->cursor.todop;
@@ -366,7 +439,6 @@ static intnat ephe_mark (intnat budget, uintnat for_cycle,
         }
       }
     }
-    budget -= Whsize_wosize(i);
 
     bool keep;
     if (data == caml_ephe_none || Is_long(data)) {
@@ -394,16 +466,15 @@ static intnat ephe_mark (intnat budget, uintnat for_cycle,
       *prev_linkp = todo;
     }
     marked++;
+    budget -= mark_work_done_between_slices();
   }
 
-  caml_gc_log
-  ("Mark Ephemeron: %s. Ephemeron cycle=%"ARCH_INTNAT_PRINTF_FORMAT"d "
-   "examined=%"ARCH_INTNAT_PRINTF_FORMAT"d "
-   "trivial_data=%"ARCH_INTNAT_PRINTF_FORMAT"d "
-   "marked=%"ARCH_INTNAT_PRINTF_FORMAT"d",
-   domain_state->ephe_info->cursor.cycle == for_cycle ?
-     "Continued from cursor" : "Discarded cursor",
-   for_cycle, marked, trivial_data, made_live);
+  caml_gc_log ("Mark Ephemeron: %s. Ephemeron cycle=%" CAML_PRIdNAT " "
+               "examined=%" CAML_PRIdNAT " trivial_data=%" CAML_PRIdNAT " "
+               "marked=%" CAML_PRIdNAT,
+               domain_state->ephe_info->cursor.cycle == for_cycle ?
+                 "Continued from cursor" : "Discarded cursor",
+               for_cycle, marked, trivial_data, made_live);
 
   domain_state->ephe_info->cursor.cycle = for_cycle;
   domain_state->ephe_info->cursor.todop = prev_linkp;
@@ -423,7 +494,6 @@ static intnat ephe_sweep (caml_domain_state* domain_state, intnat budget)
 
     if (is_unmarked(v)) {
       /* The whole array is dead, drop this ephemeron */
-      budget -= 1;
     } else {
       caml_ephe_clean(v);
       Ephe_link(v) = domain_state->ephe_info->live;
@@ -455,17 +525,6 @@ static struct {
 
 static caml_plat_mutex orphaned_lock = CAML_PLAT_MUTEX_INITIALIZER;
 
-Caml_inline value ephe_list_tail(value e)
-{
-  value last = 0;
-  while (e != 0) {
-    CAMLassert (Tag_val(e) == Abstract_tag);
-    last = e;
-    e = Ephe_link(e);
-  }
-  return last;
-}
-
 #ifdef DEBUG
 static void orph_ephe_list_verify_status (int status)
 {
@@ -484,20 +543,55 @@ static void orph_ephe_list_verify_status (int status)
 
 void caml_orphan_ephemerons (caml_domain_state* domain_state)
 {
+  CAMLassert (caml_gc_phase != Phase_sweep_main);
+
   struct caml_ephe_info* ephe_info = domain_state->ephe_info;
   if (ephe_info->todo == 0 &&
       ephe_info->live == 0 &&
       ephe_info->must_sweep_ephe == 0)
     return;
 
-  /* Force all ephemerons and their data on todo list to be alive */
-  if (ephe_info->todo) {
-    while (ephe_info->todo) {
-      ephe_mark (100000, 0, EPHE_MARK_FORCE_ALIVE);
+  /* Mark all ephemerons on live list.
+     (ephe_mark() may move unmarked ephemerons to the live list if
+      their data is none or immediate.)
+
+     See Note [invariants on orphaned ephemerons]. */
+  for (value v = ephe_info->live; v != 0; v = Ephe_link(v)) {
+    if (is_unmarked(v)) {
+      /* This can only happen when the data is trivial. */
+      CAMLassert(Ephe_data(v) == caml_ephe_none || Is_long(Ephe_data(v)));
+      caml_darken(domain_state, v, 0);
     }
-    ephe_todo_list_emptied ();
   }
-  CAMLassert (ephe_info->todo == 0);
+
+  if (caml_gc_phase == Phase_sweep_and_mark_main
+      || caml_gc_phase == Phase_mark_final)
+  {
+    /* Force all ephemerons and their data on todo list to be alive */
+    if (ephe_info->todo) {
+      while (ephe_info->todo) {
+        ephe_mark (100000, 0, EPHE_MARK_FORCE_ALIVE);
+      }
+      ephe_todo_list_emptied ();
+    }
+    /* No need to sweep ephemerons: they will be adopted before
+       the cycle completes. */
+  } else {
+    /* Ensure that the ephemerons of this domain are swept/cleaned, in
+       case they stay orphaned until the next GC cycle. This mirrors
+       the logic in [major_collection_slice] for [Phase_sweep_ephe]. */
+    if (ephe_info->must_sweep_ephe) {
+      ephe_info->must_sweep_ephe = 0;
+      prepare_for_ephe_sweeping(domain_state);
+    }
+    if (ephe_info->todo) {
+      while (ephe_info->todo) {
+        ephe_sweep(domain_state, 100000);
+      }
+      (void)caml_atomic_counter_decr(&num_domains_to_ephe_sweep);
+    }
+  }
+  CAMLassert(ephe_info->todo == 0);
 
   if (ephe_info->live) {
     value live_tail = ephe_list_tail(ephe_info->live);
@@ -510,10 +604,6 @@ void caml_orphan_ephemerons (caml_domain_state* domain_state)
     caml_plat_unlock(&orphaned_lock);
   }
 
-  if (ephe_info->must_sweep_ephe) {
-    ephe_info->must_sweep_ephe = 0;
-    (void)caml_atomic_counter_decr(&num_domains_to_ephe_sweep);
-  }
   CAMLassert (ephe_info->must_sweep_ephe == 0);
   CAMLassert (ephe_info->live == 0);
   CAMLassert (ephe_info->todo == 0);
@@ -526,13 +616,20 @@ void caml_orphan_finalisers (caml_domain_state* domain_state)
   if (f->todo_head != NULL || f->first.size != 0 || f->last.size != 0) {
     /* have some final structures */
     (void)caml_atomic_counter_incr(&num_domains_orphaning_finalisers);
-    if (caml_gc_phase != Phase_sweep_and_mark_main) {
+    /* At present, we only call this function (during
+     * domain_terminate) after caml_finish_marking(), so should be in
+     * Phase_sweep_and_mark_main. However, we shouldn't rely on that;
+     * if we're not in a mark/sweep phase then we should force the
+     * current cycle into one. */
+    if (caml_gc_phase != Phase_sweep_main &&
+        caml_gc_phase != Phase_sweep_and_mark_main) {
       /* Force a major GC cycle to simplify constraints for orphaning
          finalisers. See note attached to the declaration of
          [num_domains_orphaning_finalisers] variable in major_gc.c */
       caml_finish_major_cycle(0);
     }
-    CAMLassert(caml_gc_phase == Phase_sweep_and_mark_main);
+    CAMLassert(caml_gc_phase == Phase_sweep_main ||
+               caml_gc_phase == Phase_sweep_and_mark_main);
     CAMLassert (!f->updated_first);
     CAMLassert (!f->updated_last);
 
@@ -550,7 +647,7 @@ void caml_orphan_finalisers (caml_domain_state* domain_state)
   /* [caml_orphan_finalisers] is called in a while loop in
      [caml_domain_terminate].
      We take care to decrement the [num_domains_to_final_update*] counters only
-     if we have not already decremented it for the current cycle. */
+     if we have not already decremented them for the current cycle. */
   if(!f->updated_first) {
     (void)caml_atomic_counter_decr(&num_domains_to_final_update_first);
     f->updated_first = 1;
@@ -568,13 +665,17 @@ static int no_orphaned_work (void)
     atomic_load_acquire(&orph_structs.final_info) == NULL;
 }
 
-static void adopt_orphaned_work (void)
+static void adopt_orphaned_work (int expected_status)
 {
   caml_domain_state* domain_state = Caml_state;
   value orph_ephe_list_live, last;
   struct caml_final_info *f, *myf, *temp;
 
-  if (no_orphaned_work() || caml_domain_is_terminating())
+#ifdef DEBUG
+  orph_ephe_list_verify_status(expected_status);
+#endif
+
+  if (no_orphaned_work())
     return;
 
   caml_plat_lock_blocking(&orphaned_lock);
@@ -597,10 +698,18 @@ static void adopt_orphaned_work (void)
   while (f != NULL) {
     myf = domain_state->final_info;
     CAMLassert (caml_gc_phase == Phase_sweep_and_mark_main);
-    /* Since we are in [Phase_sweep_and_mark_main], the current domain has not
-       updated its finalisers. */
-    CAMLassert (!myf->updated_first);
-    CAMLassert (!myf->updated_last);
+
+    /* updated_first/last may be true if the current domain is terminating
+       and has orphaned some finalisers but now has to adopt back (the same
+       or other) finalisers. */
+    if (myf->updated_first){
+      (void)caml_atomic_counter_incr(&num_domains_to_final_update_first);
+      myf->updated_first = 0;
+    }
+    if (myf->updated_last){
+      (void)caml_atomic_counter_incr(&num_domains_to_final_update_last);
+      myf->updated_last = 0;
+    }
 
     if (f->todo_head) {
       /* Adopt the finalising set. */
@@ -646,6 +755,17 @@ static void adopt_orphaned_work (void)
 static atomic_uintnat alloc_counter;
 static atomic_uintnat work_counter;
 
+/* Value of work_counter at the latest color rotation (start of sweep)
+   and number of allocations done during the latest sweep phase.
+   Not atomic because these are only accessed in stw. */
+static uintnat work_counter_at_sweep_start;
+static uintnat latest_sweep_allocs;
+
+/* Small-memory mode: at the end of sweeping, we will not switch to
+   Phase_mark_and_sweep_main (and thus will stay in idle mode) until
+   work_counter has reached this value. */
+static atomic_uintnat work_counter_min_before_mark;
+
 static inline intnat max2 (intnat a, intnat b)
 {
   if (a > b){
@@ -683,6 +803,18 @@ static inline intnat diffmod (uintnat x1, uintnat x2)
   return (intnat) (x1 - x2);
 }
 
+/* Initialize the counters for GC pacing.
+   This is for use in caml_init_gc, when everything is still single-threaded.
+   caml_small_heap_limit must be initialized before calling this function.
+*/
+void caml_init_major_pacing (void)
+{
+  alloc_counter = 0;
+  work_counter = 0;
+  caml_gc_log ("work_counter: initialize to 0");
+  work_counter_min_before_mark = caml_small_heap_limit;
+}
+
 /* Reset the work and alloc counters to be equal to each other, by
  * setting them both equal to the "larger" (in the wrapping-around
  * sense we are using here for work_counter and alloc_counter).
@@ -690,21 +822,33 @@ static inline intnat diffmod (uintnat x1, uintnat x2)
  * For use at times when we have disturbed the major GC from its usual
  * pacing and tempo, for example, after any synchronous major
  * collection.
+ *
+ * add_overhead is true if the latest collection was synchronous
+ * (with caml_gc_full_major) and thus the sweep phase counted only the
+ * live data (with no floating garbage).
  */
 
-void caml_reset_major_pacing(void)
+void caml_reset_major_pacing(bool add_overhead)
 {
   bool res;
+  uintnat target;
   do {
     uintnat alloc = atomic_load(&alloc_counter);
     uintnat work = atomic_load(&work_counter);
-    uintnat target = alloc;
+    target = alloc;
     if (diffmod(work, alloc) > 0) {
       target = work;
     }
     res = (atomic_compare_exchange_strong(&alloc_counter, &alloc, target) &&
            atomic_compare_exchange_strong(&work_counter, &work, target));
   } while (!res);
+  caml_gc_log ("work_counter: reset to %" CAML_PRIuNAT, target);
+  uintnat virtual_sweep_work = latest_sweep_allocs;
+  if (add_overhead){
+    virtual_sweep_work = virtual_sweep_work / 100 * (100 + caml_percent_free);
+  }
+  work_counter_min_before_mark =
+    target + max2 (virtual_sweep_work, caml_small_heap_limit);
 }
 
 /* The [log_events] parameter is used to disable writing to the ring for two
@@ -814,42 +958,55 @@ update_major_slice_work(intnat howmuch,
 
   extra_work = (intnat) (my_extra_count * (double) total_cycle_work);
 
-  CAML_GC_MESSAGE(SLICESIZE,
-                  "heap_words = %" ARCH_INTNAT_PRINTF_FORMAT "u\n",
-                  (uintnat)heap_words);
-  CAML_GC_MESSAGE(SLICESIZE,
-                  "allocated_words = %" ARCH_INTNAT_PRINTF_FORMAT "u\n",
+  CAML_GC_MESSAGE(SLICESIZE, "heap_words = %" CAML_PRIuNAT "\n",
+                  heap_words);
+  CAML_GC_MESSAGE(SLICESIZE, "allocated_words = %" CAML_PRIuNAT "\n",
                    my_alloc_count);
-  CAML_GC_MESSAGE(SLICESIZE,
-                  "allocated_words_direct = %" ARCH_INTNAT_PRINTF_FORMAT "u\n",
+  CAML_GC_MESSAGE(SLICESIZE, "allocated_words_direct = %" CAML_PRIuNAT "\n",
                    my_alloc_direct_count);
-  CAML_GC_MESSAGE(SLICESIZE,
-                  "allocated_words_suspended = "
-                  "%" ARCH_INTNAT_PRINTF_FORMAT "u\n",
+  CAML_GC_MESSAGE(SLICESIZE, "allocated_words_suspended = %" CAML_PRIuNAT "\n",
                    my_alloc_suspended_count);
-  CAML_GC_MESSAGE(SLICESIZE,
-                  "allocated_words_resumed = %" ARCH_INTNAT_PRINTF_FORMAT "u\n",
+  CAML_GC_MESSAGE(SLICESIZE, "allocated_words_resumed = %" CAML_PRIuNAT "\n",
                    my_alloc_resumed_count);
-  CAML_GC_MESSAGE(SLICESIZE,
-                  "alloc work-to-do = %" ARCH_INTNAT_PRINTF_FORMAT "d\n",
+  CAML_GC_MESSAGE(SLICESIZE, "alloc work-to-do = %" CAML_PRIdNAT "\n",
                    alloc_work);
-  CAML_GC_MESSAGE(SLICESIZE,
-                  "dependent_words = %" ARCH_INTNAT_PRINTF_FORMAT "u\n",
+  CAML_GC_MESSAGE(SLICESIZE, "dependent_words = %" CAML_PRIuNAT "\n",
                    my_dependent_count);
-  CAML_GC_MESSAGE(SLICESIZE,
-                  "dependent work-to-do = %" ARCH_INTNAT_PRINTF_FORMAT "d\n",
+  CAML_GC_MESSAGE(SLICESIZE, "dependent work-to-do = %" CAML_PRIdNAT "\n",
                   dependent_work);
-  CAML_GC_MESSAGE(SLICESIZE,
-                  "extra_heap_resources = %" ARCH_INTNAT_PRINTF_FORMAT "uu\n",
+  CAML_GC_MESSAGE(SLICESIZE, "extra_heap_resources = %" CAML_PRIuNAT "u\n",
                   (uintnat) (my_extra_count * 1000000));
-  CAML_GC_MESSAGE(SLICESIZE,
-                  "extra work-to-do = %" ARCH_INTNAT_PRINTF_FORMAT "d\n",
+  CAML_GC_MESSAGE(SLICESIZE, "extra work-to-do = %" CAML_PRIdNAT "\n",
                   extra_work);
 
   new_work = max3 (alloc_work, dependent_work, extra_work);
-  atomic_fetch_add (&work_counter, dom_st->major_work_done_between_slices);
-  dom_st->major_work_done_between_slices = 0;
   atomic_fetch_add (&alloc_counter, new_work);
+
+  uintnat work_done_between_slices =
+    mark_work_done_between_slices() +
+    sweep_work_done_between_slices();
+  atomic_fetch_add (&work_counter, work_done_between_slices);
+
+  /* If the work_counter is falling far behind the alloc_counter,
+   * artificially catch up some of the difference. This is a band-aid
+   * for general GC pacing problems revealed by the mark-delay changes
+   * (PR #13580). */
+  int64_t pending = diffmod(atomic_load(&alloc_counter),
+                             atomic_load(&work_counter));
+  if (pending > (int64_t)total_cycle_work * 2) {
+    intnat catchup = pending - total_cycle_work;
+    CAML_GC_MESSAGE(SLICESIZE,
+                    "work counter %"CAML_PRIuNAT" falling behind "
+                    "alloc counter %"CAML_PRIuNAT" by more than "
+                    "twice a total cycle's work %"CAML_PRIuNAT"; "
+                    "catching up by %"CAML_PRIdNAT"\n",
+                    atomic_load(&work_counter),
+                    atomic_load(&alloc_counter),
+                    total_cycle_work, catchup);
+    atomic_fetch_add (&work_counter, catchup);
+    caml_gc_log ("work_counter: advance to %" CAML_PRIuNAT, work_counter);
+  }
+
   if (howmuch == AUTO_TRIGGERED_MAJOR_SLICE ||
       howmuch == GC_CALCULATE_MAJOR_SLICE) {
     dom_st->slice_target = atomic_load (&alloc_counter);
@@ -861,26 +1018,25 @@ update_major_slice_work(intnat howmuch,
   }
 
   caml_gc_log("Updated major work: [%c] "
-              " %"ARCH_INTNAT_PRINTF_FORMAT "u heap_words, "
-              " %"ARCH_INTNAT_PRINTF_FORMAT "u allocated, "
-              " %"ARCH_INTNAT_PRINTF_FORMAT "u allocated (direct), "
-              " %"ARCH_INTNAT_PRINTF_FORMAT "u allocated (suspended), "
-              " %"ARCH_INTNAT_PRINTF_FORMAT "u allocated (resumed), "
-              " %"ARCH_INTNAT_PRINTF_FORMAT "d alloc_work, "
-              " %"ARCH_INTNAT_PRINTF_FORMAT "d dependent_work, "
-              " %"ARCH_INTNAT_PRINTF_FORMAT "d extra_work,  "
-              " %"ARCH_INTNAT_PRINTF_FORMAT "u work counter %s,  "
-              " %"ARCH_INTNAT_PRINTF_FORMAT "u alloc counter,  "
-              " %"ARCH_INTNAT_PRINTF_FORMAT "u slice target,  "
-              " %"ARCH_INTNAT_PRINTF_FORMAT "d slice budget"
+              " %" CAML_PRIuNAT " heap_words, "
+              " %" CAML_PRIuNAT " allocated, "
+              " %" CAML_PRIuNAT " allocated (direct), "
+              " %" CAML_PRIuNAT " allocated (suspended), "
+              " %" CAML_PRIuNAT " allocated (resumed), "
+              " %" CAML_PRIdNAT " alloc_work, "
+              " %" CAML_PRIdNAT " dependent_work, "
+              " %" CAML_PRIdNAT " extra_work, "
+              " %" CAML_PRIuNAT " work counter %s, "
+              " %" CAML_PRIuNAT " alloc counter, "
+              " %" CAML_PRIuNAT " slice target, "
+              " %" CAML_PRIdNAT " slice budget"
               ,
               caml_gc_phase_char(may_access_gc_phase),
-              (uintnat)heap_words,
-              my_alloc_count, my_alloc_direct_count,
+              heap_words, my_alloc_count, my_alloc_direct_count,
               my_alloc_suspended_count, my_alloc_resumed_count,
               alloc_work, dependent_work, extra_work,
               atomic_load (&work_counter),
-              atomic_load (&work_counter) > atomic_load (&alloc_counter)
+              diffmod (work_counter, alloc_counter) > 0
                 ? "[ahead]" : "[behind]",
               atomic_load (&alloc_counter),
               dom_st->slice_target, dom_st->slice_budget
@@ -927,8 +1083,7 @@ static intnat get_major_slice_work(collection_slice_mode mode){
 static void commit_major_slice_work(intnat words_done) {
   caml_domain_state *dom_st = Caml_state;
 
-  caml_gc_log ("Commit major slice work: "
-               " %"ARCH_INTNAT_PRINTF_FORMAT"d words_done, ",
+  caml_gc_log ("Commit major slice work:  %" CAML_PRIdNAT " words_done, ",
                words_done);
 
   dom_st->slice_budget -= words_done;
@@ -1040,7 +1195,7 @@ static void mark_stack_prune(struct mark_stack* stk)
     ++old_compressed_entries;
   }
   if (old_compressed_entries > 0) {
-    caml_gc_log("Preserved %"ARCH_INTNAT_PRINTF_FORMAT "d compressed entries",
+    caml_gc_log("Preserved %" CAML_PRIdNAT " compressed entries",
                 old_compressed_entries);
   }
   caml_addrmap_clear(&stk->compressed_stack);
@@ -1063,9 +1218,9 @@ static void mark_stack_prune(struct mark_stack* stk)
     }
   }
 
-  caml_gc_log("Compressed %"ARCH_INTNAT_PRINTF_FORMAT "d mark stack words into "
-              "%"ARCH_INTNAT_PRINTF_FORMAT "d mark stack entries and "
-              "%"ARCH_INTNAT_PRINTF_FORMAT "d compressed entries",
+  caml_gc_log("Compressed %" CAML_PRIdNAT " mark stack words into "
+              "%" CAML_PRIdNAT " mark stack entries and "
+              "%" CAML_PRIdNAT " compressed entries",
               total_words, new_stk_count,
               compressed_entries+old_compressed_entries);
 
@@ -1082,12 +1237,13 @@ static void realloc_mark_stack (struct mark_stack* stk)
   uintnat mark_stack_large_bsize = 0;
   uintnat mark_stack_bsize = stk->size * sizeof(mark_entry);
   uintnat local_heap_bsize = caml_heap_size(Caml_state->shared_heap);
+  uintnat factor = caml_mark_stack_prune_factor;
 
   /* When the mark stack might not increase, we count the large mark entries
-     to adjust our alloaction. This is needed because large mark stack entries
+     to adjust our allocation. This is needed because large mark stack entries
      will not compress and because we are using a domain local heap bound we
      need to fit large blocks into the local mark stack. See PR#11284 */
-  if (mark_stack_bsize >= local_heap_bsize / 32) {
+  if (factor > 0 && mark_stack_bsize >= local_heap_bsize / factor) {
     for (uintnat i = 0; i < stk->count; ++i) {
       mark_entry* me = &stk->stack[i];
       if (me->end - me->start > BITS_PER_WORD)
@@ -1095,11 +1251,12 @@ static void realloc_mark_stack (struct mark_stack* stk)
     }
   }
 
-  if (mark_stack_bsize - mark_stack_large_bsize < local_heap_bsize / 32) {
+  if (factor == 0 ||
+      mark_stack_bsize - mark_stack_large_bsize < local_heap_bsize / factor) {
     uintnat target_bsize = (mark_stack_bsize - mark_stack_large_bsize) * 2
                               + mark_stack_large_bsize;
-    caml_gc_log ("Growing mark stack to %"ARCH_INTNAT_PRINTF_FORMAT"uk bytes"
-                 "(large block %"ARCH_INTNAT_PRINTF_FORMAT"uk bytes)\n",
+    caml_gc_log ("Growing mark stack to %" CAML_PRIuNAT "k bytes"
+                 "(large block %" CAML_PRIuNAT "k bytes)\n",
                  target_bsize / 1024, mark_stack_large_bsize / 1024);
 
     new = (mark_entry*) caml_stat_resize_noexc ((char*) stk->stack,
@@ -1112,9 +1269,8 @@ static void realloc_mark_stack (struct mark_stack* stk)
     caml_gc_log ("No room for growing mark stack. Compressing..\n");
   }
 
-  caml_gc_log ("Mark stack size is %"ARCH_INTNAT_PRINTF_FORMAT"u "
-               "bytes (> major heap size of this domain %"
-               ARCH_INTNAT_PRINTF_FORMAT"u bytes / 32). Compressing..\n",
+  caml_gc_log ("Mark stack size is %" CAML_PRIuNAT " bytes (> major heap size "
+               "of this domain %" CAML_PRIuNAT " bytes / 32). Compressing...\n",
                mark_stack_bsize,
                local_heap_bsize);
   mark_stack_prune(stk);
@@ -1195,15 +1351,14 @@ static intnat mark_stack_push_block(struct mark_stack* stk, value block)
 
 /* This function shrinks the mark stack back to the MARK_STACK_INIT_SIZE size
    and is called at domain termination via caml_finish_marking. */
-void caml_shrink_mark_stack (void)
+static void shrink_mark_stack (void)
 {
   struct mark_stack* stk = Caml_state->mark_stack;
   intnat init_stack_bsize = MARK_STACK_INIT_SIZE * sizeof(mark_entry);
   mark_entry* shrunk_stack;
 
-  caml_gc_log ("Shrinking mark stack to %"
-                  ARCH_INTNAT_PRINTF_FORMAT "uk bytes\n",
-                  init_stack_bsize / 1024);
+  caml_gc_log ("Shrinking mark stack to %" CAML_PRIuNAT "k bytes\n",
+               init_stack_bsize / 1024);
 
   shrunk_stack = (mark_entry*) caml_stat_resize_noexc ((char*) stk->stack,
                                               init_stack_bsize);
@@ -1304,7 +1459,7 @@ Caml_noinline static intnat do_some_marking(struct mark_stack* stk,
 
       if (Tag_hd(hd) == Cont_tag) {
         caml_darken_cont(block);
-        budget -= Wosize_hd(hd);
+        budget -= Whsize_hd(hd);
         continue;
       }
 
@@ -1396,6 +1551,7 @@ again:
 /* mark until the budget runs out or marking is done */
 static intnat mark(intnat budget) {
   caml_domain_state *domain_state = Caml_state;
+  CAMLassert(caml_marking_started());
   while (budget > 0 && !domain_state->marking_done) {
     budget = do_some_marking(domain_state->mark_stack, budget);
     if (budget > 0) {
@@ -1454,6 +1610,7 @@ void caml_darken_cont(value cont)
                           Ptr_val(stk), 0);
         atomic_store_release(Hp_atomic_val(cont),
                              With_status_hd(hd, caml_global_heap_state.MARKED));
+        Caml_state->mark_work_done_between_slices += Whsize_hd(hd);
       }
     }
   }
@@ -1463,6 +1620,7 @@ void caml_darken(void* state, value v, volatile value* ignored) {
   header_t hd;
   if (!Is_markable (v)) return; /* foreign stack, at least */
 
+  CAMLassert(caml_marking_started());
   hd = Hd_val(v);
   if (Tag_hd(hd) == Infix_tag) {
     v -= Infix_offset_hd(hd);
@@ -1482,6 +1640,9 @@ void caml_darken(void* state, value v, volatile value* ignored) {
          With_status_hd(hd, caml_global_heap_state.MARKED));
       if (Tag_hd(hd) < No_scan_tag) {
         mark_stack_push_block(domain_state->mark_stack, v);
+        Caml_state->mark_work_done_between_slices += 1; /* just the header */
+      } else {
+        Caml_state->mark_work_done_between_slices += Whsize_hd(hd);
       }
     }
   }
@@ -1491,6 +1652,106 @@ void caml_darken(void* state, value v, volatile value* ignored) {
  * Major GC cycle
  ******************************************************************************/
 
+/* True when some domain wants to enter Phase_sweep_and_mark_main */
+atomic_uintnat caml_gc_mark_phase_requested;
+
+static void request_mark_phase (void)
+{
+  if (caml_gc_phase == Phase_sweep_main &&
+      atomic_load_relaxed(&caml_gc_mark_phase_requested) == 0)
+    atomic_store_release(&caml_gc_mark_phase_requested, 1);
+}
+
+void caml_mark_roots_stw (int participant_count,
+                          caml_domain_state** barrier_participants)
+{
+  if (caml_gc_phase != Phase_sweep_main)
+    return;
+
+  static atomic_uintnat global_roots_status;
+  /* The above atomic has one of the following values */
+  enum {
+    WAITING, /* The global roots have not yet been marked */
+    MARKING, /* One domain is marking the global roots */
+    MARKED   /* All global roots have been marked */
+  };
+
+  /* Synchronise and change the phase */
+  Caml_global_barrier_if_final(participant_count) {
+    caml_gc_phase = Phase_sweep_and_mark_main;
+    caml_gc_log ("work_counter: %" CAML_PRIuNAT " at root marking",
+                 work_counter);
+    atomic_store_relaxed(&global_roots_status, WAITING);
+
+    latest_sweep_allocs = diffmod (work_counter, work_counter_at_sweep_start);
+
+    /* Note [invariants on orphaned ephmerons]:
+       Here we adopt orphaned work from domains that were spawned and
+       terminated in the previous cycle. There must be no orphaned
+       work remaining when this phase change takes place because
+       orphaned work contains roots.
+
+       [adopt_orphaned_work] also verifies that the ephemerons to be adopted
+       all have status [UNMARKED] in this cycle.
+
+       Note that ephemerons are not orphaned in [Phase_sweep_main]. When
+       orphaned, ephemerons and their data are [MARKED]. Any unadopted
+       ephemerons must come from last cycle. Due to the GC cycling, the
+       [MARKED] ephemerons must have status [UNMARKED] now. */
+    adopt_orphaned_work (caml_global_heap_state.UNMARKED);
+  }
+
+  caml_domain_state* domain = Caml_state;
+
+  prepare_for_ephe_marking(domain);
+
+  CAML_EV_BEGIN(EV_MAJOR_MARK_ROOTS);
+  {
+    uintnat work_status = WAITING; /* Temporary for compare-and-swap */
+    /* The domain which does the compare-and-swap then marks the
+     * global roots.
+     * Ambitious TODO: make global root marking incremental, parallel,
+     * and concurrent. */
+    if (atomic_load_relaxed(&global_roots_status) == WAITING &&
+        atomic_compare_exchange_strong(&global_roots_status,
+                                       &work_status, MARKING)) {
+      caml_scan_global_roots(&caml_darken, domain);
+      atomic_store_release(&global_roots_status, MARKED);
+    }
+  }
+  /* Locals, C locals, systhreads & finalisers */
+  caml_do_roots (&caml_darken, darken_scanning_flags, domain, domain, 0);
+  CAML_EV_END(EV_MAJOR_MARK_ROOTS);
+
+  CAML_EV_BEGIN(EV_MAJOR_MEMPROF_ROOTS);
+  caml_memprof_scan_roots(caml_darken, darken_scanning_flags, domain,
+                          domain, false);
+  CAML_EV_END(EV_MAJOR_MEMPROF_ROOTS);
+
+  caml_gc_log("Marking started, %ld entries on mark stack",
+              (long)domain->mark_stack->count);
+
+  if (domain->ephe_info->todo == (value) NULL)
+    ephe_todo_list_emptied();
+
+  /* Wait until global roots are marked before leaving the slice,
+     using the time to do some opportunistic work. Mutators can alter
+     the set of global roots, so they should not run while global
+     roots are being marked. But a domain's local roots can only be
+     changed by that domain, so it's OK for other domains to leave the
+     STW. */
+
+  if (atomic_load_acquire(&global_roots_status) != MARKED) {
+    CAML_EV_BEGIN(EV_MAJOR_MARK_OPPORTUNISTIC);
+    SPIN_WAIT {
+      caml_opportunistic_major_collection_slice(1000);
+      if (atomic_load_acquire(&global_roots_status) == MARKED)
+        break;
+    }
+    CAML_EV_END(EV_MAJOR_MARK_OPPORTUNISTIC);
+  }
+}
+
 static void cycle_major_heap_from_stw_single(
   caml_domain_state* domain,
   uintnat num_domains_in_stw)
@@ -1499,8 +1760,8 @@ static void cycle_major_heap_from_stw_single(
   /* FIXME: delete caml_cycle_heap_from_stw_single
      and have per-domain copies of the data? */
   caml_cycle_heap_from_stw_single();
-  caml_gc_log("GC cycle %lu completed (heap cycled)",
-              (long unsigned int)caml_major_cycles_completed);
+  caml_gc_log("GC cycle %" CAML_PRIuNAT " completed (heap cycled)",
+              caml_major_cycles_completed);
 
   caml_major_cycles_completed++;
   CAML_GC_MESSAGE(SLICESIZE, "Starting major GC cycle\n");
@@ -1514,9 +1775,9 @@ static void cycle_major_heap_from_stw_single(
     not_garbage_words = s.heap_stats.pool_live_words
       + s.heap_stats.large_words;
     swept_words = domain->swept_words;
-    caml_gc_log ("heap_words: %"ARCH_INTNAT_PRINTF_FORMAT"d "
-                 "not_garbage_words %"ARCH_INTNAT_PRINTF_FORMAT"d "
-                 "swept_words %"ARCH_INTNAT_PRINTF_FORMAT"d",
+    caml_gc_log ("heap_words: %" CAML_PRIdNAT " "
+                 "not_garbage_words %" CAML_PRIdNAT " "
+                 "swept_words %" CAML_PRIdNAT,
                  heap_words, not_garbage_words, swept_words);
 
     static struct {
@@ -1552,12 +1813,16 @@ static void cycle_major_heap_from_stw_single(
   caml_atomic_counter_init(&num_domains_to_sweep, num_domains_in_stw);
   caml_atomic_counter_init(&num_domains_to_mark, num_domains_in_stw);
 
-  caml_gc_phase = Phase_sweep_and_mark_main;
+  caml_gc_phase = Phase_sweep_main;
+  work_counter_at_sweep_start = work_counter;
+  caml_gc_log ("work_counter: %" CAML_PRIuNAT " at start of sweep",
+               work_counter_at_sweep_start);
+  work_counter_min_before_mark = work_counter + caml_small_heap_limit;
+  atomic_store(&caml_gc_mark_phase_requested, 0);
   caml_atomic_counter_init(&ephe_cycle_info.num_domains_todo,
                            num_domains_in_stw);
   caml_atomic_counter_init(&ephe_cycle_info.ephe_cycle, 1);
   caml_atomic_counter_init(&ephe_cycle_info.num_domains_done, 0);
-
   caml_atomic_counter_init(&num_domains_to_ephe_sweep, 0);
   /* Will be set to the correct number when switching to
      [Phase_sweep_ephe] */
@@ -1566,8 +1831,6 @@ static void cycle_major_heap_from_stw_single(
                            num_domains_in_stw);
   caml_atomic_counter_init(&num_domains_to_final_update_last,
                            num_domains_in_stw);
-
-  atomic_store(&domain_global_roots_started, WORK_UNSTARTED);
 
   caml_code_fragment_cleanup_from_stw_single();
 }
@@ -1653,51 +1916,7 @@ static void stw_cycle_all_domains(
                   (uintnat)local_stats.large_blocks);
 
   domain->sweeping_done = 0;
-
-  /* Mark roots for new cycle */
   domain->marking_done = 0;
-
-  CAML_EV_BEGIN(EV_MAJOR_MARK_ROOTS);
-  caml_do_roots (&caml_darken, darken_scanning_flags, domain, domain, 0);
-  {
-    uintnat work_unstarted = WORK_UNSTARTED;
-    if(atomic_compare_exchange_strong(&domain_global_roots_started,
-                                      &work_unstarted,
-                                      WORK_STARTED)){
-        caml_scan_global_roots(&caml_darken, domain);
-    }
-  }
-  CAML_EV_END(EV_MAJOR_MARK_ROOTS);
-
-  CAML_EV_BEGIN(EV_MAJOR_MEMPROF_ROOTS);
-  caml_memprof_scan_roots(caml_darken, darken_scanning_flags, domain,
-                          domain, false);
-  CAML_EV_END(EV_MAJOR_MEMPROF_ROOTS);
-
-  if (domain->mark_stack->count == 0 &&
-      !caml_addrmap_iter_ok(&domain->mark_stack->compressed_stack,
-                            domain->mark_stack->compressed_stack_iter)
-      ) {
-    (void)caml_atomic_counter_decr(&num_domains_to_mark);
-    domain->marking_done = 1;
-  }
-
-  /* Ephemerons */
-#ifdef DEBUG
-  orph_ephe_list_verify_status (caml_global_heap_state.UNMARKED);
-#endif
-  /* Adopt orphaned work from domains that were spawned and terminated in the
-     previous cycle. */
-  adopt_orphaned_work ();
-  CAMLassert(domain->ephe_info->todo == (value) NULL);
-  domain->ephe_info->todo = domain->ephe_info->live;
-  domain->ephe_info->live = (value) NULL;
-  domain->ephe_info->must_sweep_ephe = 0;
-  domain->ephe_info->cycle = 0;
-  domain->ephe_info->cursor.todop = NULL;
-  domain->ephe_info->cursor.cycle = 0;
-  if (domain->ephe_info->todo == (value) NULL)
-    ephe_todo_list_emptied();
 
   /* Finalisers */
   domain->final_info->updated_first = 0;
@@ -1745,10 +1964,10 @@ static int is_complete_phase_mark_final (void)
   return
     /* updated finalise first values */
     caml_gc_phase == Phase_mark_final &&
-    caml_atomic_counter_value (&num_domains_to_final_update_first) == 0 &&
+    caml_atomic_counter_value(&num_domains_to_final_update_first) == 0 &&
 
     /* Marking is done */
-    caml_atomic_counter_value (&num_domains_to_mark) == 0 &&
+    caml_atomic_counter_value(&num_domains_to_mark) == 0 &&
 
     /* Ephemeron marking is done */
     caml_atomic_counter_value(&ephe_cycle_info.num_domains_todo) ==
@@ -1763,10 +1982,10 @@ static int is_complete_phase_sweep_ephe (void)
   return
     /* All domains have swept their ephemerons */
     caml_gc_phase == Phase_sweep_ephe &&
-    caml_atomic_counter_value (&num_domains_to_ephe_sweep) == 0 &&
+    caml_atomic_counter_value(&num_domains_to_ephe_sweep) == 0 &&
 
     /* All domains have updated finalise last values */
-    caml_atomic_counter_value (&num_domains_to_final_update_last) == 0 &&
+    caml_atomic_counter_value(&num_domains_to_final_update_last) == 0 &&
 
     /* All orphaned structures have been adopted */
     no_orphaned_work();
@@ -1799,7 +2018,8 @@ static void stw_try_complete_gc_phase(
 
 intnat caml_opportunistic_major_work_available (caml_domain_state* domain_state)
 {
-  return !domain_state->sweeping_done || !domain_state->marking_done;
+  return !domain_state->sweeping_done ||
+    (caml_marking_started() && !domain_state->marking_done);
 }
 
 static char collection_slice_mode_char(collection_slice_mode mode)
@@ -1872,8 +2092,36 @@ static void major_collection_slice(intnat howmuch,
     if (log_events) CAML_EV_END(EV_MAJOR_SWEEP);
   }
 
+  if (domain_state->sweeping_done && !caml_marking_started()) {
+    /* We do not immediately trigger a minor GC, but instead wait for
+     * the next one to happen normally. This gives some chance that
+     * other domains will finish sweeping as well.
+     * TODO: consider sharing sweep work between domains. */
+    /* TODO: this code doesn't play well with the overlap between
+       sweeping and marking (when a domain finishes its sweeping work
+       long before another). We need to do load-balancing on the
+       sweep work to have all domains switch to Idle (and then Mark)
+       at the same time. (Needed for performance, not for safety.)
+     */
+    uintnat wkcnt = work_counter;
+    intnat idle = diffmod (work_counter_min_before_mark, wkcnt);
+    if (idle <= 0){
+      /* Idle phase is finished (or never existed), we should start marking. */
+      request_mark_phase();
+    }else{
+      /* Idle phase: do nothing but commit to the work counter. */
+      intnat todo = diffmod (alloc_counter, wkcnt);
+      todo = min2(todo, idle);
+      caml_gc_log("Idle phase: %" CAML_PRIdNAT "%s", todo,
+                  todo == idle ? " [finished]" : "");
+      commit_major_slice_work (todo);
+      if (todo == idle) request_mark_phase ();
+    }
+  }
+
 mark_again:
-  if (!domain_state->marking_done &&
+  if (caml_marking_started() &&
+      !domain_state->marking_done &&
       get_major_slice_work(mode) > 0) {
     if (log_events) CAML_EV_BEGIN(EV_MAJOR_MARK);
 
@@ -1881,6 +2129,11 @@ mark_again:
            (budget = get_major_slice_work(mode)) > 0) {
       intnat left = mark(budget);
       intnat work_done = budget - left;
+      /* It is possible to call caml_darken directly during marking,
+         if we e.g. discover a continuation and mark its stack.
+         This work should count towards this slice */
+      work_done += mark_work_done_between_slices();
+
       mark_work += work_done;
       commit_major_slice_work(work_done);
     }
@@ -1888,10 +2141,17 @@ mark_again:
     if (log_events) CAML_EV_END(EV_MAJOR_MARK);
   }
 
-  if (mode != Slice_opportunistic) {
+  if (mode != Slice_opportunistic && caml_marking_started()) {
     /* Finalisers */
+
+    /* TODO: various improvement work here:
+     * - updating finalisers should be made incremental;
+     * - we should measure and account for the work of it against work meters.
+     * - but until it is made incremental, don't gate it on available work.
+     *   because we have to do it (and therefore advance the phase) in domains
+     *   which don't allocate. */
+
     if (caml_gc_phase == Phase_mark_final &&
-        get_major_slice_work(mode) > 0 &&
         caml_final_update_first(domain_state)) {
       /* This domain has updated finalise first values */
       (void)caml_atomic_counter_decr(&num_domains_to_final_update_first);
@@ -1900,18 +2160,18 @@ mark_again:
         goto mark_again;
     }
 
+    /* TODO finaliser improvement work as listed above. */
+
     if (caml_gc_phase == Phase_sweep_ephe &&
-        get_major_slice_work(mode) > 0 &&
         caml_final_update_last(domain_state)) {
       /* This domain has updated finalise last values */
       (void)caml_atomic_counter_decr(&num_domains_to_final_update_last);
       /* Nothing has been marked while updating last */
     }
 
-#ifdef DEBUG
-    orph_ephe_list_verify_status (caml_global_heap_state.MARKED);
-#endif
-    adopt_orphaned_work();
+    if (!caml_domain_is_terminating()){
+      adopt_orphaned_work(caml_global_heap_state.MARKED);
+    }
 
     /* Ephemerons */
     if (caml_gc_phase != Phase_sweep_ephe) {
@@ -1956,26 +2216,8 @@ mark_again:
       /* Ephemeron Sweeping */
 
       if (domain_state->ephe_info->must_sweep_ephe) {
-        /* Move the ephemerons on the live list to the todo list. This is
-           needed since the live list may contain ephemerons with unmarked
-           keys, which need to be cleaned. This code is executed exactly once
-           per major cycle per domain. */
         domain_state->ephe_info->must_sweep_ephe = 0;
-
-        value e = ephe_list_tail (domain_state->ephe_info->todo);
-        if (e == (value)NULL) {
-          domain_state->ephe_info->todo = domain_state->ephe_info->live;
-        } else {
-          CAMLassert(Ephe_link(e) == (value)NULL);
-          Ephe_link(e) = domain_state->ephe_info->live;
-        }
-        domain_state->ephe_info->live = (value)NULL;
-
-        /* If the todo list is empty, then the ephemeron has no sweeping work
-         * to do. */
-        if (domain_state->ephe_info->todo == 0) {
-          (void)caml_atomic_counter_decr(&num_domains_to_ephe_sweep);
-        }
+        prepare_for_ephe_sweeping(domain_state);
       }
 
       if (domain_state->ephe_info->todo != 0) {
@@ -1985,7 +2227,7 @@ mark_again:
 
         while (domain_state->ephe_info->todo != 0 &&
                (budget = get_major_slice_work(mode)) > 0) {
-          intnat left = ephe_sweep (domain_state, budget);
+          intnat left = ephe_sweep(domain_state, budget);
           intnat work_done = budget - left;
           commit_major_slice_work(work_done);
         }
@@ -1998,6 +2240,9 @@ mark_again:
     }
 
     /* Complete GC phase */
+
+    /* TODO: move this outside the containing if so that it's possible
+     * in opportunistic slices? */
     if (is_complete_phase_sweep_and_mark_main() ||
         is_complete_phase_mark_final ()) {
       CAMLassert (caml_gc_phase != Phase_sweep_ephe);
@@ -2017,14 +2262,13 @@ mark_again:
   call_timing_hook(&caml_major_slice_end_hook);
   if (log_events) CAML_EV_END(EV_MAJOR_SLICE);
 
-  caml_gc_log
-    ("Major slice [%c%c%c]: %ld sweep, %ld mark (%lu blocks)",
+  caml_gc_log("Major slice [%c%c%c]: %" CAML_PRIdNAT " sweep, "
+              "% " CAML_PRIdNAT " mark (%" CAML_PRIuNAT " blocks)",
               collection_slice_mode_char(mode),
               !caml_incoming_interrupts_queued() ? '.' : '*',
               caml_gc_phase_char(may_access_gc_phase),
-              (long)sweep_work, (long)mark_work,
-              (unsigned long)(domain_state->stat_blocks_marked
-                                                      - blocks_marked_before));
+              sweep_work, mark_work,
+              domain_state->stat_blocks_marked - blocks_marked_before);
 
   if (mode != Slice_opportunistic && is_complete_phase_sweep_ephe()) {
     /* To handle the case where multiple domains try to finish the major cycle
@@ -2107,8 +2351,10 @@ static void stw_finish_major_cycle (caml_domain_state* domain, void* arg,
      will only terminate when [caml_major_cycles_completed] is
      incremented, and this happens in [cycle_all_domains] inside
      a barrier. */
+  request_mark_phase();
   caml_empty_minor_heap_no_major_slice_from_stw
     (domain, (void*)0, participating_count, participating);
+  CAMLassert (caml_marking_started());
 
   CAML_EV_BEGIN(EV_MAJOR_FINISH_CYCLE);
   while (params.saved_major_cycles == caml_major_cycles_completed) {
@@ -2138,16 +2384,24 @@ int caml_mark_stack_is_empty(void)
 }
 #endif
 
-void caml_empty_mark_stack (void)
+static void empty_mark_stack (void)
 {
   while (!Caml_state->marking_done){
+    /* while, not if: it is possible for caml_empty_minor_heaps_once
+       to actually do a full major GC cycle, and end up returning with
+       caml_marking_started false, because the next cycle has started */
+    while (!caml_marking_started()) {
+      request_mark_phase();
+      /* This calls caml_mark_roots_stw with the minor heap empty */
+      caml_empty_minor_heaps_once();
+    }
     mark(1000);
     caml_handle_incoming_interrupts();
   }
 
   if (Caml_state->stat_blocks_marked)
-    caml_gc_log("Finished marking major heap. Marked %u blocks",
-                (unsigned)Caml_state->stat_blocks_marked);
+    caml_gc_log("Finished marking major heap. Marked %" CAML_PRIuNAT " blocks",
+                Caml_state->stat_blocks_marked);
   Caml_state->stat_blocks_marked = 0;
 }
 
@@ -2155,8 +2409,8 @@ void caml_finish_marking (void)
 {
   if (!Caml_state->marking_done) {
     CAML_EV_BEGIN(EV_MAJOR_FINISH_MARKING);
-    caml_empty_mark_stack();
-    caml_shrink_mark_stack();
+    empty_mark_stack();
+    shrink_mark_stack();
     Caml_state->stat_major_words += Caml_state->allocated_words;
     Caml_state->current_ramp_up_allocated_words_diff +=
       Caml_state->allocated_words_suspended;
@@ -2164,6 +2418,7 @@ void caml_finish_marking (void)
     Caml_state->allocated_words_direct = 0;
     Caml_state->allocated_words_suspended = 0;
     Caml_state->allocated_words_resumed = 0;
+    CAMLassert(Caml_state->marking_done);
     CAML_EV_END(EV_MAJOR_FINISH_MARKING);
   }
 }
@@ -2203,9 +2458,20 @@ int caml_init_major_gc(caml_domain_state* d) {
   d->mark_stack->compressed_stack_iter =
                   caml_addrmap_iterator(&d->mark_stack->compressed_stack);
 
-  /* Fresh domains do not need to performing marking or sweeping. */
-  d->sweeping_done = 1;
-  d->marking_done = 1;
+  if (caml_gc_phase == Phase_sweep_main) {
+    /* This fresh domain will allocate UNMARKED until we start
+     * marking, so must mark in this cycle. */
+    d->sweeping_done = 1;
+    d->marking_done = 0;
+    (void)caml_atomic_counter_incr(&num_domains_to_mark);
+    (void)caml_atomic_counter_incr(&ephe_cycle_info.num_domains_todo);
+  } else {
+    /* This fresh domain will allocate MARKED in this cycle,
+     * so doesn't need to mark. */
+    d->sweeping_done = 1;
+    d->marking_done = 1;
+  }
+
   /* Finalisers. Fresh domains participate in updating finalisers. */
   d->final_info = caml_alloc_final_info ();
   if(d->final_info == NULL) {

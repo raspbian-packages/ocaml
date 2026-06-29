@@ -4,11 +4,10 @@ Entering h
 Entering i
 Throwing ExnA...
 Caught an ExnA
-Raised at Exn_reraise.i in file "exn_reraise.ml", line 28, characters 9-21
-Called from Exn_reraise.h in file "exn_reraise.ml", line 33, characters 6-10
-Called from Exn_reraise.g in file "exn_reraise.ml", line 39, characters 2-6
-Called from Exn_reraise.f in file "exn_reraise.ml", line 44, characters 7-11
-Leaving f
+Raised at Exn_reraise.i in file "exn_reraise.ml", line 31, characters 9-21
+Called from Exn_reraise.h in file "exn_reraise.ml", line 36, characters 6-10
+Called from Exn_reraise.g in file "exn_reraise.ml", line 42, characters 2-6
+Called from Exn_reraise.f in file "exn_reraise.ml", line 47, characters 7-11
 ==================
 WARNING: ThreadSanitizer: data race (pid=<implemspecific>)
   Write of size 8 at <implemspecific> by thread T2 (mutexes: write M<implemspecific>):
@@ -41,12 +40,14 @@ WARNING: ThreadSanitizer: data race (pid=<implemspecific>)
 
   Thread T2 (tid=<implemspecific>, running) created by main thread at:
     #0 pthread_create <implemspecific> (<implemspecific>)
-    #1 caml_domain_spawn <implemspecific> (<implemspecific>)
-    #2 caml_c_call <implemspecific> (<implemspecific>)
-    #3 camlStdlib__Domain$spawn_<implemspecific> <implemspecific> (<implemspecific>)
-    #4 camlExn_reraise$entry <implemspecific> (<implemspecific>)
-    #5 caml_program <implemspecific> (<implemspecific>)
+    #1 caml_plat_thread_create <implemspecific> (<implemspecific>)
+    #2 caml_domain_spawn <implemspecific> (<implemspecific>)
+    #3 caml_c_call <implemspecific> (<implemspecific>)
+    #4 camlStdlib__Domain$spawn_<implemspecific> <implemspecific> (<implemspecific>)
+    #5 camlExn_reraise$entry <implemspecific> (<implemspecific>)
+    #6 caml_program <implemspecific> (<implemspecific>)
 
 SUMMARY: ThreadSanitizer: data race (<systemspecific>:<implemspecific>) in camlExn_reraise$writer_<implemspecific>
 ==================
+Leaving f
 ThreadSanitizer: reported 1 warnings

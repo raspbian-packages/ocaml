@@ -37,7 +37,7 @@ let string_of_variance t v =
     ""
 let rec is_arrow_type t =
   match Types.get_desc t with
-    Types.Tarrow _ -> true
+    Types.Tarrow _ | Types.Tfunctor _ -> true
   | Types.Tlink t2 -> is_arrow_type t2
   | Types.Ttuple _
   | Types.Tconstr _
@@ -48,7 +48,7 @@ let rec is_arrow_type t =
 
 let rec need_parent t =
   match Types.get_desc t with
-    Types.Tarrow _ | Types.Ttuple _ -> true
+    Types.Tarrow _ | Types.Ttuple _ | Types.Tfunctor _ -> true
   | Types.Tlink t2 -> need_parent t2
   | Types.Tconstr _
   | Types.Tvar _ | Types.Tunivar _ | Types.Tobject _ | Types.Tpoly _
@@ -244,6 +244,9 @@ let string_of_type t =
   | M.Type_record l ->
      P.sprintf "= %s{\n%s\n}\n" (if priv then "private " else "")
        (string_of_record l)
+
+  | M.Type_external name ->
+      P.sprintf "= external %S" name
  in
  P.sprintf "type %s %s %s%s%s" parameters_str (Name.simple t.M.ty_name)
    manifest_str type_kind_str

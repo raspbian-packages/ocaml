@@ -8,16 +8,28 @@ accident if this prospective calendar ever matches the real release calendar.
 
 
 # Main versions
-(Last updated on 29th September 2025)
+(Last updated on 9 October 2025)
+
+## OCaml 5.6.0
+
+|    Release            | Expected (early)   | Expected (late)    | Actual      |
+|-----------------------|--------------------|--------------------|-------------|
+| Feature freeze        | 1st June 2026      |  1st August 2026   |             |
+
+## OCaml 5.5.0
+
+|    Release            | Expected (early)   | Expected (late)    | Actual      |
+|-----------------------|--------------------|--------------------|-------------|
+| Feature freeze        | 1st January 2026   |  (same)            |             |
 
 ## OCaml 5.4.0
 
-| Release               | Expected (early) | Expected (late) | Actual       |
-|-----------------------|------------------|-----------------|--------------|
-| Feature freeze        | 15th April 2025  | (same)          |              |
-| 1st beta release      | 15th May         | 15th June       | 22nd July    |
-| 1st release candidate | 15th June        | 15th July       | 29 September |
-| Release               | 21st June        | 1st August      |              |
+|    Release            | Expected (early) | Expected (late)  | Actual          |
+|-----------------------|------------------|------------------|-----------------|
+| Feature freeze        | 15th April 2025  |  (same)          |  22nd April     |
+| 1st beta release      | 15th May         |  15th June       |  22nd July      |
+| 1st release candidate | 15th June        |  15th July       |  29th September |
+| Release               | 21st June        |  1st August      |   9th October   |
 
 ## OCaml 5.3.0
 
