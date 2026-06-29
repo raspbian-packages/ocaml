@@ -89,45 +89,21 @@ let eval_value_path env path =
 
 (* Install, remove a printer (as in toplevel/topdirs) *)
 
-(* Very close to Topdirs.install_printer_by_kind
-   except that we do fetch the (remote) values
-   {b and fallback if it fails} *)
- let install_printer lid =
-  match Topprinters.find_printer Env.empty lid with
+let install_printer lid =
+  let eval_value_path env path =
+    try
+      eval_value_path env path
+    with Symtable.Error(Symtable.Undefined_global global) ->
+      let s = Symtable.Global.name global in
+      raise (Error (`Unavailable_module(s, lid))) in
+  match Topprinters.install eval_value_path Env.empty lid with
   | Error error -> raise (Error (error :> error))
-  | Ok (path, kind) ->
-      let v =
-        try
-          eval_value_path Env.empty path
-        with Symtable.Error(Symtable.Undefined_global global) ->
-          let s = Symtable.Global.name global in
-          raise (Error (`Unavailable_module(s, lid))) in
-      let print_with_fallback ppf f remote_val =
-        try
-          f (Debugcom.Remote_value.obj remote_val)
-        with
-          Debugcom.Marshalling_error ->
-            fprintf ppf "<cannot fetch remote object>" in
-      match kind with
-      | Topprinters.Old ty_arg ->
-          let print_function ppf remote_val =
-            print_with_fallback ppf (Obj.obj v) remote_val in
-          Printval.install_printer path ty_arg print_function
-      | Topprinters.Simple ty_arg ->
-          let print_function ppf remote_val =
-            print_with_fallback ppf (Obj.obj v ppf) remote_val in
-          Printval.install_printer path ty_arg print_function
-      | Topprinters.Generic _ ->
-          raise (Error (`Wrong_type lid))
+  | Ok () -> ()
 
 let remove_printer lid =
-  match Topprinters.find_printer Env.empty lid with
+  match Topprinters.remove Env.empty lid with
   | Error error -> raise (Error (error :> error))
-  | Ok (path, _kind) ->
-      try
-        Printval.remove_printer path
-      with Not_found ->
-        raise(Error(`No_active_printer path))
+  | Ok () -> ()
 
 (* Error report *)
 

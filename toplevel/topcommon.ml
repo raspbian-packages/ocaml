@@ -119,8 +119,12 @@ module MakeEvalPrinter (E: EVAL_BASE) = struct
   let eval_class_path env path =
     eval_path Env.find_class_address env path
 
-
-  module Printer = Genprintval.Make(Obj)(struct
+  module My_obj = struct
+    include Obj
+    let base_obj = obj
+    let obj v = Ok (obj v)
+  end
+  module Printer = Genprintval.Make(My_obj)(struct
       type valu = Obj.t
       exception Error
       let eval_address addr =
@@ -154,15 +158,6 @@ module MakeEvalPrinter (E: EVAL_BASE) = struct
       | Some b ->
           print_string b;
           backtrace := None
-
-  type ('a, 'b) gen_printer = ('a, 'b) Genprintval.gen_printer =
-    | Zero of 'b
-    | Succ of ('a -> ('a, 'b) gen_printer)
-
-  let install_printer = Printer.install_printer
-  let install_generic_printer = Printer.install_generic_printer
-  let install_generic_printer' = Printer.install_generic_printer'
-  let remove_printer = Printer.remove_printer
 
 end
 

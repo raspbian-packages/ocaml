@@ -2,10 +2,9 @@
 /*                                                                        */
 /*                                 OCaml                                  */
 /*                                                                        */
-/*             Xavier Leroy, projet Cristal, INRIA Rocquencourt           */
+/*            David Allsopp, University of Cambridge & Tarides            */
 /*                                                                        */
-/*   Copyright 1996 Institut National de Recherche en Informatique et     */
-/*     en Automatique.                                                    */
+/*   Copyright 2025 David Allsopp Ltd.                                    */
 /*                                                                        */
 /*   All rights reserved.  This file is distributed under the terms of    */
 /*   the GNU Lesser General Public License version 2.1, with the          */
@@ -13,28 +12,16 @@
 /*                                                                        */
 /**************************************************************************/
 
-#include <stdio.h>
-#include <caml/mlvalues.h>
-#include <caml/memory.h>
-#include <caml/signals.h>
-#include "caml/unixsupport.h"
+/* Micro-program used to sit in PATH to test local path search for bytecode
+   executables. */
 
-CAMLprim value caml_unix_rename(value path1, value path2)
+#define CAML_INTERNALS
+#include <caml/callback.h>
+#include <stdio.h>
+
+int main_os(int argc, char_os **argv)
 {
-  CAMLparam2(path1, path2);
-  char * p1;
-  char * p2;
-  int ret;
-  caml_unix_check_path(path1, "rename");
-  caml_unix_check_path(path2, "rename");
-  p1 = caml_stat_strdup(String_val(path1));
-  p2 = caml_stat_strdup(String_val(path2));
-  caml_enter_blocking_section();
-  ret = rename(p1, p2);
-  caml_leave_blocking_section();
-  caml_stat_free(p2);
-  caml_stat_free(p1);
-  if (ret == -1)
-    caml_uerror("rename", path1);
-  CAMLreturn(Val_unit);
+  printf("The poisoned runtime has been invoked!\n"
+         "This suggests something is wrong in stdlib/header.c\n");
+  return 1;
 }

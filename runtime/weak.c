@@ -78,8 +78,10 @@ CAMLprim value caml_ephe_create (value len)
     caml_invalid_argument ("Weak.create");
   res = caml_alloc_shr (size, Abstract_tag);
 
+  /* Add the new ephemeron to the live list */
   Ephe_link(res) = domain_state->ephe_info->live;
   domain_state->ephe_info->live = res;
+
   for (mlsize_t i = CAML_EPHE_DATA_OFFSET; i < size; i++)
     Field(res, i) = caml_ephe_none;
   /* run memprof callbacks */
@@ -137,7 +139,7 @@ static void do_check_key_clean(value e, mlsize_t offset)
     if (Tag_val(elt) == Infix_tag) elt -= Infix_offset_val(elt);
     if (is_unmarked(elt)) {
       Field(e, offset) = caml_ephe_none;
-      Field(e,CAML_EPHE_DATA_OFFSET) = caml_ephe_none;
+      atomic_store_relaxed(Ephe_data_addr(e), caml_ephe_none);
     }
   }
 }
@@ -181,7 +183,7 @@ void caml_ephe_clean (value v) {
   child = Ephe_data(v);
   if (child != caml_ephe_none) {
     if (release_data) {
-      Field(v, CAML_EPHE_DATA_OFFSET) = caml_ephe_none;
+      atomic_store_relaxed(Ephe_data_addr(v), caml_ephe_none);
     }
 #ifdef DEBUG
     else if (Is_block (child) && !Is_young (child)) {
@@ -221,7 +223,7 @@ static void ephe_modify (value e, mlsize_t offset, value val)
   volatile value *fp = &Field(e, offset);
 
 #if defined(WITH_THREAD_SANITIZER) && defined(NATIVE_CODE)
-  __tsan_func_entry(__builtin_return_address(0));
+  caml_tsan_func_entry(__builtin_return_address(0));
 #endif
 
   ephe_write_barrier(e, offset, val);
@@ -230,8 +232,8 @@ static void ephe_modify (value e, mlsize_t offset, value val)
   atomic_thread_fence(memory_order_acquire);
 
 #if defined(WITH_THREAD_SANITIZER) && defined(NATIVE_CODE)
-  __tsan_write8((void *)fp);
-  __tsan_func_exit(NULL);
+  caml_tsan_write8((void *)fp);
+  caml_tsan_func_exit();
 #endif
 
   atomic_store_release(&Op_atomic_val((value)fp)[0], val);
@@ -296,7 +298,8 @@ static value ephe_get_field (value e, mlsize_t offset)
   if (elt == caml_ephe_none) {
     res = Val_none;
   } else {
-    caml_darken (Caml_state, elt, 0);
+    if (caml_marking_started())
+      caml_darken (Caml_state, elt, 0);
     res = caml_alloc_small (1, Tag_some);
     Field(res, 0) = elt;
   }
@@ -347,7 +350,8 @@ static void ephe_copy_and_darken(value from, value to)
   caml_domain_state* domain_state = Caml_state;
   while (i < Wosize_val(to)) {
     value field = Field(from, i);
-    caml_darken (domain_state, field, 0);
+    if (caml_marking_started())
+      caml_darken (domain_state, field, 0);
     Store_field(to, i, field);
     ++ i;
   }
@@ -381,7 +385,8 @@ static value ephe_get_field_copy (value e, mlsize_t offset)
 
     /* Don't copy, but do darken, custom blocks #7279 */
     if (Tag_val(val) == Custom_tag) {
-      caml_darken (Caml_state, val, 0);
+      if (caml_marking_started())
+        caml_darken (Caml_state, val, 0);
       copy = val;
       goto some;
     }
@@ -523,7 +528,8 @@ CAMLprim value caml_ephe_blit_data (value es, value ed)
 
   value v = Ephe_data(es);
   ephe_modify(ed, CAML_EPHE_DATA_OFFSET, v);
-  caml_darken(Caml_state, v, 0);
+  if (caml_marking_started())
+    caml_darken(Caml_state, v, 0);
   /* [ed] may be in [Caml_state->ephe_info->live] list. The data value may be
      unmarked. The ephemerons on the live list are not scanned during ephemeron
      marking. Hence, unconditionally darken the data value. */
