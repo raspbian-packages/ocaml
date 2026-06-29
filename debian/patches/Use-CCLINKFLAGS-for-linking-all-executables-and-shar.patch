@@ -16,10 +16,10 @@ Last-Update: <2021-12-21>
  1 file changed, 4 insertions(+)
 
 diff --git a/configure.ac b/configure.ac
-index 3754ad8..929b13e 100644
+index 167629f..8e04d96 100644
 --- a/configure.ac
 +++ b/configure.ac
-@@ -1450,6 +1450,10 @@ AS_CASE([$target],
+@@ -1575,6 +1575,10 @@ AS_CASE([$target],
      [oc_ldflags="$oc_ldflags -Wl,-z,nobtcfi"
       natdynlinkopts="$natdynlinkopts -Wl,-z,nobtcfi"])
  

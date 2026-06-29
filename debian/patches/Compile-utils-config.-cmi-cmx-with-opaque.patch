@@ -8,10 +8,10 @@ The goal is to stabilize compiler-libs ABI.
  1 file changed, 6 insertions(+)
 
 diff --git a/Makefile b/Makefile
-index 4ce5da6..c9d4300 100644
+index 852a417..f07e881 100644
 --- a/Makefile
 +++ b/Makefile
-@@ -2546,6 +2546,12 @@ endif
+@@ -2643,6 +2643,12 @@ endif
  %.cmx: %.ml
  	$(V_OCAMLOPT)$(COMPILE_NATIVE_MODULE) -c $<
  
