@@ -229,6 +229,15 @@ let process_file x =
        push run_stdlib x
      ) else Some x
 
+let process_mangled x =
+  if String.includes ~affix:"ocamlrun" x then
+    push ocaml_base x
+  else if String.includes ~affix:(stdlib_dir ^ "/stublibs/") x then
+    push run_stdlib x
+  else if String.includes ~affix:(stdlib_dir ^ "/lib") x then
+    push dev_stdlib x
+  else Some x
+
 let remaining =
   installed_files
   |> move_all_to ocaml ((=) "usr/share/doc/ocaml/Changes")
@@ -245,6 +254,7 @@ let remaining =
   |> move_all_to ocaml_man (String.ends_with ~suffix:".3o")
   |> List.filter_map process_static
   |> List.filter_map process_file
+  |> List.filter_map process_mangled
 
 let () =
   match remaining with
