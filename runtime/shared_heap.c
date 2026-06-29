@@ -50,7 +50,7 @@ typedef struct pool {
   struct pool* next;
   value* next_obj;
   caml_domain_state* owner;
-  sizeclass sz;
+  union { sizeclass sz; value fill; };
 } pool;
 static_assert(sizeof(pool) == Bsize_wsize(POOL_HEADER_WSIZE), "");
 #define POOL_SLAB_WOFFSET(sz) (POOL_HEADER_WSIZE + wastage_sizeclass[sz])
