@@ -6,3 +6,4 @@ Mark-test_compact_manydomains-as-multicore.patch
 Compile-utils-config.-cmi-cmx-with-opaque.patch
 Print-.cmi-flags-in-objinfo.patch
 Avoid-static-assertion-failure-on-m68k.patch
+Define-PATH_MAX-if-undefined-e.g.-on-Hurd.patch
