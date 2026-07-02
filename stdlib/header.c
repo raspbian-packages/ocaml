@@ -155,6 +155,11 @@ NORETURN static void exit_with_error(const wchar_t *wstr1,
 #include <sys/types.h>
 #include <sys/stat.h>
 
+/* hurd does not have PATH_MAX defined */
+#if !defined(PATH_MAX)
+#define PATH_MAX 4096
+#endif
+
 /* O_BINARY is defined in Gnulib, but is not POSIX */
 #ifndef O_BINARY
 #define O_BINARY 0
