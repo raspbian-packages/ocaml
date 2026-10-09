@@ -1,3 +1,9 @@
+ocaml (5.5.1-1~exp2) experimental; urgency=medium
+
+  * driver/pparse: support source files larger that max_string_length
+
+ -- Stéphane Glondu <glondu@debian.org>  Fri, 09 Oct 2026 06:44:11 +0300
+
 ocaml (5.5.1-1~exp1) experimental; urgency=medium
 
   * New upstream release
