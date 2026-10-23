@@ -1,5 +1,5 @@
 Version: 5
 
-Source: https://caml.inria.fr/pub/distrib/ocaml-@ANY_VERSION@/
-Matching-Pattern: ocaml-@ANY_VERSION@\.tar\.xz
-Uversionmangle: s/\+/~/
+Source: https://api.github.com/repos/ocaml/ocaml/releases?per_page=50
+Matching-Pattern: https://github.com/ocaml/ocaml/releases/download/[^/]+/ocaml-@ANY_VERSION@-full\.tar\.gz
+Searchmode: plain
