@@ -1,6 +1,7 @@
-ocaml (5.5.2-1) UNRELEASED; urgency=medium
+ocaml (5.5.2-1~exp1) UNRELEASED; urgency=medium
 
   * New upstream release
+  * Update debian/watch to point to GitHub
 
  -- Stéphane Glondu <glondu@debian.org>  Fri, 23 Oct 2026 15:20:09 +0200
 
