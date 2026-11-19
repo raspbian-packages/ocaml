@@ -1,3 +1,9 @@
+ocaml (5.5.2-1) unstable; urgency=medium
+
+  * Upload to unstable
+
+ -- Stéphane Glondu <glondu@debian.org>  Thu, 19 Nov 2026 09:07:25 +0100
+
 ocaml (5.5.2-1~exp1) experimental; urgency=medium
 
   * New upstream release
