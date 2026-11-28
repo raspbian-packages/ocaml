@@ -8,3 +8,4 @@ Print-.cmi-flags-in-objinfo.patch
 Avoid-static-assertion-failure-on-m68k.patch
 Define-PATH_MAX-if-undefined-e.g.-on-Hurd.patch
 driver-pparse-support-source-files-larger-that-max_string.patch
+Align-atoms-and-weak_dummy-on-sizeof-value.patch
