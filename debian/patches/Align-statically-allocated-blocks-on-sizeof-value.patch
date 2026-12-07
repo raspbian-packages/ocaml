@@ -1,0 +1,83 @@
+From: =?utf-8?q?St=C3=A9phane_Glondu?= <glondu@debian.org>
+Date: Sat, 28 Nov 2026 07:17:11 +0100
+Subject: Align statically allocated blocks on sizeof(value)
+
+This is no guaranteed on m68k, where 32-bit values are 16-bit aligned.
+
+Also, document the alignment requirement in address_class.h.
+
+Bug: https://github.com/ocaml/ocaml/issues/15428
+Forwarded: https://github.com/ocaml/ocaml/pull/15429
+---
+ runtime/array.c              | 2 +-
+ runtime/callback.c           | 2 +-
+ runtime/caml/address_class.h | 2 ++
+ runtime/shared_heap.c        | 2 +-
+ runtime/weak.c               | 2 +-
+ 5 files changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/runtime/array.c b/runtime/array.c
+index 2c08a60..6648c52 100644
+--- a/runtime/array.c
++++ b/runtime/array.c
+@@ -271,7 +271,7 @@ CAMLprim value caml_array_create_float(value len)
+   return caml_floatarray_create (len);
+ #else
+   /* A signaling NaN, statically allocated */
+-  static const uintnat some_float_contents[] = {
++  static CAMLalign(sizeof(value)) const uintnat some_float_contents[] = {
+     Caml_out_of_heap_header(Double_wosize, Double_tag),
+ #if defined(ARCH_SIXTYFOUR)
+     0x7FF0000000000001
+diff --git a/runtime/callback.c b/runtime/callback.c
+index 6f3d3da..5ded6bf 100644
+--- a/runtime/callback.c
++++ b/runtime/callback.c
+@@ -83,7 +83,7 @@ Caml_inline void restore_stack_parent(caml_domain_state* domain_state,
+ #include "caml/fix_code.h"
+ #include "caml/fiber.h"
+ 
+-static opcode_t callback_code[] = { STOP };
++static CAMLalign(sizeof(value)) opcode_t callback_code[] = { STOP };
+ 
+ void caml_init_callbacks(void)
+ {
+diff --git a/runtime/caml/address_class.h b/runtime/caml/address_class.h
+index cd5a19f..777c4b4 100644
+--- a/runtime/caml/address_class.h
++++ b/runtime/caml/address_class.h
+@@ -31,6 +31,8 @@
+    - a pointer to a well-formed block outside the minor heap. It may be in the
+      major heap, or static data allocated by the OCaml code or the OCaml
+      runtime, or a foreign pointer.
++   Moreover, a pointer must be aligned modulo sizeof(value), which is not
++   automatic on e.g. m68k.
+ 
+    To create a well-formed block outside the heap that the GC will not scan,
+    one can use the Caml_out_of_heap_header from mlvalues.h.
+diff --git a/runtime/shared_heap.c b/runtime/shared_heap.c
+index 0894441..6e78456 100644
+--- a/runtime/shared_heap.c
++++ b/runtime/shared_heap.c
+@@ -873,7 +873,7 @@ void caml_accum_orphan_heap_stats(struct heap_stats* acc)
+ 
+ 
+ /* Atoms */
+-static const header_t atoms[256] = {
++static CAMLalign(sizeof(value)) const header_t atoms[256] = {
+ #define A(i) Make_header(0, i, NOT_MARKABLE)
+ A(0),A(1),A(2),A(3),A(4),A(5),A(6),A(7),A(8),A(9),A(10),
+ A(11),A(12),A(13),A(14),A(15),A(16),A(17),A(18),A(19),A(20),
+diff --git a/runtime/weak.c b/runtime/weak.c
+index 279077e..e1c165a 100644
+--- a/runtime/weak.c
++++ b/runtime/weak.c
+@@ -30,7 +30,7 @@
+ #include "caml/weak.h"
+ #include "caml/platform.h"
+ 
+-static value weak_dummy[] =
++static CAMLalign(sizeof(value)) value weak_dummy[] =
+   {(value)Make_header(0,Abstract_tag, NOT_MARKABLE),
+    Val_unit,
+    (value)Make_header(0,Abstract_tag, NOT_MARKABLE),
