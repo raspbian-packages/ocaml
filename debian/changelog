@@ -1,3 +1,11 @@
+ocaml (5.5.2-3) unstable; urgency=medium
+
+  * debian/patches:
+    - Align statically allocated blocks on sizeof(value)
+    - Add a catch-all for system=linux
+
+ -- Stéphane Glondu <glondu@debian.org>  Fri, 11 Dec 2026 06:35:19 +0100
+
 ocaml (5.5.2-2) unstable; urgency=medium
 
   * Align atoms and weak_dummy on sizeof(value)
