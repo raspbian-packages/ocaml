@@ -1,0 +1,25 @@
+From: =?utf-8?q?St=C3=A9phane_Glondu?= <glondu@debian.org>
+Date: Fri, 11 Dec 2026 06:32:40 +0100
+Subject: Add a catch-all for system=linux
+
+Debian's loong64 is "loongarch64-unknown-linux-gnu" and was not
+matched by anything, leaving "system=unknown".
+
+Forwarded: https://github.com/ocaml/ocaml/pull/15501
+---
+ configure.ac | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/configure.ac b/configure.ac
+index b4f863e..7e4787f 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -1743,6 +1743,8 @@ AS_CASE([$target],
+     [has_native_backend=yes; arch=amd64; system=cygwin],
+   [riscv64-*-linux*],
+     [has_native_backend=yes; arch=riscv; model=riscv64; system=linux],
++  [*-*-linux*],
++    [system=linux],
+   [x86_64-*-gnu*],
+     [has_native_backend=yes; arch=amd64; system=gnu],
+   [aarch64-*-none|arm64-*-none|aarch64-*-elf*|arm64-*-elf*],
